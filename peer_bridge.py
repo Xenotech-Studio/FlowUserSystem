@@ -19,6 +19,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from redis import Redis
 
+from .redis_config import named_redis_from_url, redis_url_from_env
 
 ACCOUNT_POSTS = frozenset({
     "/api/user", "/api/delete_user", "/api/change_user_password",
@@ -172,11 +173,31 @@ class PeerAccountRedis:
         return getattr(self.sessions, name)
 
 
+def scoped_account_redis_configured() -> bool:
+    return any(os.getenv(name) for name in (
+        "FLOPS_ACCOUNT_PEER_URL", "FLOPS_LEGACY_ACCOUNT_REDIS_URL",
+        "FLOPS_LEGACY_ACCOUNT_REDIS_URL_FILE",
+    ))
+
+
 def install_peer_accounts(
     app: FastAPI, service: str, *, reader: Redis | None = None, sessions: Redis | None = None,
 ) -> AccountPeerClient | None:
     origin = os.getenv("FLOPS_ACCOUNT_PEER_URL")
+    legacy_url = redis_url_from_env("FLOPS_LEGACY_ACCOUNT_REDIS_URL")
+    if origin and legacy_url:
+        raise RuntimeError("Peer mode and legacy account Redis are mutually exclusive")
     if not origin:
+        if legacy_url:
+            legacy = named_redis_from_url(legacy_url)
+            app.state.redis_user = legacy
+
+            @app.on_event("startup")
+            def restore_named_legacy_redis():
+                previous = app.state.redis_user
+                app.state.redis_user = legacy
+                if previous is not legacy:
+                    previous.close()
         return None
     peer = AccountPeerClient(origin, service, os.environ["FLOPS_ACCOUNT_PEER_SECRET"])
     if reader is None:
@@ -245,7 +266,7 @@ def _guarded_gitdoc_delete(peer: AccountPeerClient):
 class AccountReadsForBusiness:
     """Keep existing business callers' account lookups on the scoped clients."""
 
-    def __init__(self, business: Redis, accounts: PeerAccountRedis) -> None:
+    def __init__(self, business: Redis, accounts: PeerAccountRedis | Redis) -> None:
         self.business = business
         self.accounts = accounts
 
