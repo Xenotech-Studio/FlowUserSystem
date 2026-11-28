@@ -15,7 +15,7 @@ from typing import Any, Callable, Optional
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .session_store import SessionStore
+    from .session_store import ProfileStore, SessionStore
 import json
 import time
 import uuid
@@ -413,6 +413,7 @@ def register_user_apis(
     avatar_bucket: Optional[str] = None,
     avatar_folder: str = "AVATARS",
     session_store_cls: Optional[Callable[..., "SessionStore"]] = None,
+    profile_store: Optional["ProfileStore"] = None,
 ):
     """
     注册所有用户相关的 API 路由和数据库初始化
@@ -433,6 +434,8 @@ def register_user_apis(
                    ``(redis_provider=, issue_token=, resolve_token=, dual_save=)`` 构造。不传时回退到
                    宿主顶层模块 ``session_store_redis.RedisSessionStore``（旧接法，经 sys.path 根解析）。
     
+      profile_store: 可选的账号资料存储。令牌仍使用 app.state.redis_user。
+
     返回:
       get_current_user_id: 可用于 Depends 的依赖函数，用于获取当前用户ID
     """
@@ -465,10 +468,22 @@ def register_user_apis(
         _avatar_file_to_url = _builtin_file_to_url
     _avatar_bucket = avatar_bucket if avatar_bucket else USER_SYSTEM_COS_BUCKET
     
+    def _profile(user_id: str) -> dict | None:
+        if profile_store is not None:
+            return profile_store.get_user(user_id)
+        raw = app.state.redis_user.get(f"user:{user_id}")
+        return json.loads(raw) if raw else None
+
     @app.get("/api/users")
     async def get_users(super_command: str = None):
         """Retrieve all users from Redis. not commonly used."""
         r_user = app.state.redis_user
+        if profile_store is not None:
+            profiles = profile_store.list_users()
+            if super_command == "just do it":
+                return profiles
+            return [{k: v for k, v in profile.items() if k in visitor_userinfo_keys}
+                    for profile in profiles]
         if super_command == "just do it":
             # 如果是超级命令，返回所有用户信息
             users = []
@@ -494,12 +509,9 @@ def register_user_apis(
     async def get_user(user_id: str, access_token: str = None):
         """Retrieve a single user by ID"""
         r_user = app.state.redis_user
-        key = f"user:{user_id}"
-        if not r_user.exists(key):
+        userInfo = _profile(user_id)
+        if userInfo is None:
             raise HTTPException(status_code=404, detail="User not found")
-        
-        user_info_raw = r_user.get(key)
-        userInfo = json.loads(user_info_raw)
         is_self = False
         
         # 检查 access token 是否存在
@@ -540,7 +552,15 @@ def register_user_apis(
             user_data.update(generate_srp_credentials(user_id, plaintext_pw))
 
         key = f"user:{user_id}"
-        if r_user.exists(key):
+        if profile_store is not None:
+            payload_user, created = profile_store.upsert_user(user_data, clear_password=bool(plaintext_pw))
+            if created:
+                hooks.call_user_created(user_id, payload_user, r_user)
+                msg = "User added successfully"
+            else:
+                hooks.call_user_updated(user_id, payload_user, r_user)
+                msg = "User updated successfully"
+        elif r_user.exists(key):
             # 更新用户信息
             existing_user_raw = r_user.get(key)
             existing_user = json.loads(existing_user_raw)
@@ -572,6 +592,14 @@ def register_user_apis(
         user_id = user_data.get("id")
         if not user_id:
             raise HTTPException(status_code=400, detail="User ID is required")
+        if profile_store is not None:
+            def before_delete(profile: dict) -> None:
+                hooks.call_user_deleted(user_id, profile, r_user)
+                if before_user_key_deleted is not None:
+                    before_user_key_deleted(user_id)
+
+            profile_store.delete_user(user_id, before_delete)
+            return {"message": f"User {user_id} deleted successfully"}
         key = f"user:{user_id}"
         if not r_user.exists(key):
             raise HTTPException(status_code=404, detail="User not found")
@@ -602,12 +630,9 @@ def register_user_apis(
         user_id = change_request.get("id")
         if not user_id:
             raise HTTPException(status_code=400, detail="User ID is required")
-        key = f"user:{user_id}"
-        if not r_user.exists(key):
+        user = _profile(user_id)
+        if user is None:
             raise HTTPException(status_code=404, detail="User not found")
-        
-        user_raw = r_user.get(key)
-        user = json.loads(user_raw)
         new_password = change_request.get("password")
         old_password = change_request.get("old_password")
         super_command = change_request.get("super_command")
@@ -622,8 +647,11 @@ def register_user_apis(
             raise HTTPException(status_code=400, detail="Old password is incorrect")
 
         user["password"] = new_password
-        r_user.set(key, json.dumps(user).encode('utf-8'))
-        _hs_dual_save_user(user)
+        if profile_store is not None:
+            profile_store.save_user(user)
+        else:
+            r_user.set(f"user:{user_id}", json.dumps(user).encode('utf-8'))
+            _hs_dual_save_user(user)
 
         user_hidding_password = user.copy()
         user_hidding_password.pop("password", None)
@@ -636,12 +664,9 @@ def register_user_apis(
         user_id = login_request.get("id")
         if not user_id:
             raise HTTPException(status_code=400, detail="User ID is required")
-        key = f"user:{user_id}"
-        if not r_user.exists(key):
+        user = _profile(user_id)
+        if user is None:
             raise HTTPException(status_code=404, detail="User not found")
-
-        user_raw = r_user.get(key)
-        user = json.loads(user_raw)
         password = login_request.get("password")
         if not password:
             raise HTTPException(status_code=400, detail="Password is required")
@@ -660,7 +685,10 @@ def register_user_apis(
             )
 
         device_name = login_request.get("device_name", "Unknown Device")
-        existing_token = issue_or_reuse_access_token(r_user, user_id, device_name)
+        existing_token = (
+            profile_store.issue_profile_token(user, device_name) if profile_store is not None
+            else issue_or_reuse_access_token(r_user, user_id, device_name)
+        )
         _set_sso_cookie(response, existing_token)
         public_user = {k: v for k, v in user.items() if k not in self_userinfo_keys_mask}
         return {"message": "Login successful", "user": public_user, "access_token": existing_token}
@@ -693,12 +721,9 @@ def register_user_apis(
             r_user.expire(f"access_token_lookup:{estore_access_token}", 30 * 24 * 60 * 60)
 
         # 4. 获取用户信息
-        key = f"user:{user_id}"
-        if not r_user.exists(key):
+        user = _profile(user_id)
+        if user is None:
             raise HTTPException(status_code=404, detail="User not found")
-        
-        user_raw = r_user.get(key)
-        user = json.loads(user_raw)
         return {"message": "Login validated successfully", "user": user, "device_name": device_name}
 
     @app.get("/api/my_sessions")
@@ -852,7 +877,7 @@ def register_user_apis(
         if not user_id:
             raise HTTPException(status_code=400, detail="User ID is required")
         key = f"user:{user_id}"
-        if not r_user.exists(key):
+        if not (r_user.exists(key) if profile_store is None else _profile(user_id) is not None):
             raise HTTPException(status_code=404, detail="User not found")
 
         # 检查权限
@@ -882,7 +907,7 @@ def register_user_apis(
         if not user_id:
             raise HTTPException(status_code=400, detail="User ID is required")
         key = f"user:{user_id}"
-        if not r_user.exists(key):
+        if not (r_user.exists(key) if profile_store is None else _profile(user_id) is not None):
             raise HTTPException(status_code=404, detail="User not found")
 
         # 检查权限

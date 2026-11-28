@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Dict, Optional, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -48,4 +48,24 @@ class SessionStore(Protocol):
         ...
 
 
-__all__ = ["SessionStore"]
+class ProfileStore(Protocol):
+    """Optional account storage for the legacy profile and login routes."""
+
+    def get_user(self, user_id: str) -> Optional[Dict[str, Any]]: ...
+
+    def list_users(self) -> list[Dict[str, Any]]: ...
+
+    def upsert_user(
+        self, fields: Dict[str, Any], *, clear_password: bool,
+    ) -> tuple[Dict[str, Any], bool]: ...
+
+    def save_user(self, user: Dict[str, Any]) -> None: ...
+
+    def delete_user(
+        self, user_id: str, before_delete: Callable[[Dict[str, Any]], None],
+    ) -> None: ...
+
+    def issue_profile_token(self, profile: Dict[str, Any], device_name: str) -> str: ...
+
+
+__all__ = ["ProfileStore", "SessionStore"]
