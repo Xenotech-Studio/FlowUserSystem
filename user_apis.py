@@ -371,15 +371,20 @@ def init_user_redis(
     redis_host: Optional[str] = None,
     redis_port: Optional[int] = None,
     redis_db: Optional[int] = None,
+    redis_url: Optional[str] = None,
 ):
     """
     初始化用户系统的 Redis 连接。
+
+    redis_url 显式指定具名 Redis 身份时优先使用，否则遵循以下优先级。
 
     优先级：
       1) 显式参数（redis_host/redis_port/redis_db）
       2) 环境变量（FLOWSYS_REDIS_HOST/FLOWSYS_REDIS_PORT/FLOWSYS_REDIS_DB）
       3) 模块默认值（REDIS_HOST/REDIS_PORT/REDIS_USER_DB）
     """
+    from .redis_config import named_redis_from_url
+
     resolved_host = redis_host or os.getenv("FLOWSYS_REDIS_HOST", REDIS_HOST)
     resolved_port = int(redis_port if redis_port is not None else os.getenv("FLOWSYS_REDIS_PORT", REDIS_PORT))
     resolved_db = int(redis_db if redis_db is not None else os.getenv("FLOWSYS_REDIS_DB", REDIS_USER_DB))
@@ -387,6 +392,9 @@ def init_user_redis(
     @app.on_event("startup")
     def _startup_user_redis():
         # redis_user: 存储用户相关数据（用户信息、访问令牌）
+        if redis_url is not None:
+            app.state.redis_user = named_redis_from_url(redis_url)
+            return
         app.state.redis_user = redis.Redis(
             host=resolved_host, port=resolved_port, db=resolved_db, decode_responses=False
         )
