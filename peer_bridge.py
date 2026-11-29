@@ -95,6 +95,9 @@ class PeerAccountRedis:
         context = _request.get()
         if name.startswith("user:"):
             if context is None:
+                if os.getenv("FLOPS_ORDINARY_ACCOUNT_REDIS") == "1":
+                    value = self.peer.call("read", {"user_id": name[5:]})["profile"]
+                    return json.dumps(value, ensure_ascii=False).encode() if value is not None else None
                 return self.reader.get(key)
             value = self._snapshot(name[5:], context)["profile"]
             return json.dumps(value, ensure_ascii=False).encode() if value is not None else None
@@ -114,7 +117,7 @@ class PeerAccountRedis:
     def exists(self, *keys):
         if len(keys) == 1 and _key_name(keys[0]).startswith("user:"):
             context = _request.get()
-            if context is None:
+            if context is None and os.getenv("FLOPS_ORDINARY_ACCOUNT_REDIS") != "1":
                 return self.reader.exists(keys[0])
             return int(self.get(keys[0]) is not None)
         return self.sessions.exists(*keys)
@@ -206,7 +209,9 @@ def install_peer_accounts(
         sessions = Redis.from_url(os.environ["FLOPS_ACCOUNT_SESSION_REDIS_URL"])
     reader_name = reader.connection_pool.connection_kwargs.get("username")
     sessions_name = sessions.connection_pool.connection_kwargs.get("username")
-    if not reader_name or not sessions_name or reader_name == sessions_name or "default" in (reader_name, sessions_name):
+    if os.getenv("FLOPS_ORDINARY_ACCOUNT_REDIS") != "1" and (
+        not reader_name or not sessions_name or reader_name == sessions_name or "default" in (reader_name, sessions_name)
+    ):
         raise ValueError("Account readers and session writers require distinct named Redis identities")
     bridge = PeerAccountRedis(reader, sessions, peer)
 
